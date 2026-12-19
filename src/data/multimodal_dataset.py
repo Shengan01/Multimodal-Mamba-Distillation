@@ -6,15 +6,14 @@ inputs for TWO different models simultaneously in each batch:
 
     Teacher (LLaVA-1.5):
         - pixel_values:   (B, 3, 336, 336) via LLaVA's CLIP processor
-        - input_ids:      tokenized with LLaVA's tokenizer (Vicuna/Llama format)
-        - attention_mask:  matching attention mask
+        - input_ids:      tokenized with LLaVA's tokenizer, right-padded
+        - attention_mask: matching attention mask
 
     Student (Vim + Mamba):
         - student_pixel_values: (B, 3, 224, 224) via standard ImageNet normalization
-        - student_input_ids:    tokenized with GPT-NeoX tokenizer
+        - student_input_ids:    the teacher's tokens after the image block
 
-Both models see the SAME image and text, but preprocessed differently
-to match their respective architectures.
+Both models see the SAME image and the SAME text tokens (see encoding.py).
 
 We support two data sources:
     1. LLaVA-Instruct-150K (JSON + COCO images) — for full training
@@ -26,7 +25,6 @@ Reference:
 """
 
 import json
-import os
 from pathlib import Path
 from typing import Optional
 
@@ -34,7 +32,9 @@ import torch
 from PIL import Image
 from torch.utils.data import Dataset
 from torchvision import transforms
-from transformers import AutoProcessor, AutoTokenizer
+from transformers import AutoProcessor
+
+from src.data.encoding import IGNORE_INDEX, encode_conversation, pad_right
 
 
 # Standard ImageNet normalization for the student's Vim encoder
@@ -47,28 +47,23 @@ STUDENT_IMAGE_TRANSFORM = transforms.Compose([
     ),
 ])
 
-# LLaVA prompt template — the <image> token tells the processor
-# where to inject visual tokens
-LLAVA_PROMPT_TEMPLATE = "USER: <image>\n{instruction}\nASSISTANT: {response}"
-
-
 class MultimodalDistillationDataset(Dataset):
     """
     Dataset that produces dual-preprocessed samples for teacher and student.
 
     Each sample contains:
-        - teacher_pixel_values:  Image for LLaVA (336x336, CLIP normalization)
-        - teacher_input_ids:     Text tokenized for LLaVA
-        - teacher_attention_mask: Attention mask for LLaVA
+        - pixel_values:          Image for LLaVA (336x336, CLIP normalization)
+        - input_ids:             Teacher tokens, padded to max_length
+        - attention_mask:        Attention mask for LLaVA
+        - teacher_text_start:    Teacher position of the first token after the image
         - student_pixel_values:  Image for Vim (224x224, ImageNet normalization)
-        - student_input_ids:     Text tokenized for Mamba (GPT-NeoX tokenizer)
-        - labels:                Ground truth token IDs for hard loss (optional)
+        - student_input_ids:     Text tokens shared with the teacher (unpadded)
+        - labels:                Response token IDs, -100 elsewhere (unshifted)
 
     Args:
         json_path:      Path to the LLaVA-Instruct-150K JSON file.
         images_dir:     Path to directory containing the images.
         teacher_model_id: HuggingFace model ID for the teacher's processor.
-        student_tokenizer_id: HuggingFace tokenizer ID for the student.
         max_length:     Maximum token sequence length.
         limit:          Limit the dataset size (useful for debugging).
     """
@@ -78,7 +73,6 @@ class MultimodalDistillationDataset(Dataset):
         json_path: str,
         images_dir: str,
         teacher_model_id: str = "llava-hf/llava-1.5-7b-hf",
-        student_tokenizer_id: str = "EleutherAI/gpt-neox-20b",
         max_length: int = 512,
         limit: Optional[int] = None,
     ):
@@ -92,14 +86,9 @@ class MultimodalDistillationDataset(Dataset):
         if limit is not None:
             self.data = self.data[:limit]
 
-        # Teacher preprocessing (LLaVA processor handles image + text jointly)
+        # One tokenizer for both models, taken from the teacher
         self.teacher_processor = AutoProcessor.from_pretrained(teacher_model_id)
-        self.teacher_processor.tokenizer.padding_side = "left"
-
-        # Student preprocessing
-        self.student_tokenizer = AutoTokenizer.from_pretrained(student_tokenizer_id)
-        if self.student_tokenizer.pad_token is None:
-            self.student_tokenizer.pad_token = self.student_tokenizer.eos_token
+        self.pad_token_id = self.teacher_processor.tokenizer.pad_token_id
         self.student_image_transform = STUDENT_IMAGE_TRANSFORM
 
     def __len__(self) -> int:
@@ -139,114 +128,102 @@ class MultimodalDistillationDataset(Dataset):
 
         # Extract text
         instruction, response = self._extract_conversation(item)
-        full_text = LLAVA_PROMPT_TEMPLATE.format(
-            instruction=instruction,
-            response=response,
+        sample = encode_conversation(
+            self.teacher_processor, image, instruction, response, self.max_length
         )
 
-        # --- Teacher preprocessing ---
-        teacher_prompt = f"USER: <image>\n{instruction}\nASSISTANT: {response}"
-        teacher_inputs = self.teacher_processor(
-            text=teacher_prompt,
-            images=image,
-            return_tensors="pt",
-            max_length=self.max_length,
-            truncation=True,
-            padding="max_length",
-        )
-
-        # --- Student preprocessing ---
-        # Image: standard torchvision transform for Vim (224x224)
-        student_pixel_values = self.student_image_transform(image)
-
-        # Text: tokenize with GPT-NeoX tokenizer for Mamba
-        student_text = f"{instruction} {response}"
-        student_tokens = self.student_tokenizer(
-            student_text,
-            return_tensors="pt",
-            max_length=self.max_length,
-            truncation=True,
-            padding="max_length",
-        )
-
-        # Build labels for hard loss (shift by 1 for next-token prediction)
-        labels = student_tokens["input_ids"].clone().squeeze(0)
-        # Mask padding tokens with -100 so CrossEntropyLoss ignores them
-        labels[labels == self.student_tokenizer.pad_token_id] = -100
+        # Pad the teacher on the right so that text_start stays valid
+        ids = sample["teacher_input_ids"]
+        input_ids = torch.full((self.max_length,), self.pad_token_id, dtype=torch.long)
+        input_ids[: len(ids)] = ids
+        attention_mask = torch.zeros(self.max_length, dtype=torch.long)
+        attention_mask[: len(ids)] = 1
 
         return {
-            "pixel_values": teacher_inputs["pixel_values"].squeeze(0),
-            "input_ids": teacher_inputs["input_ids"].squeeze(0),
-            "attention_mask": teacher_inputs["attention_mask"].squeeze(0),
-            "student_pixel_values": student_pixel_values,
-            "student_input_ids": student_tokens["input_ids"].squeeze(0),
-            "labels": labels,
+            "pixel_values": sample["teacher_pixel_values"],
+            "input_ids": input_ids,
+            "attention_mask": attention_mask,
+            "teacher_text_start": torch.tensor(sample["text_start"]),
+            "student_pixel_values": self.student_image_transform(image),
+            "student_input_ids": sample["student_input_ids"],
+            "labels": sample["labels"],
         }
 
 
 class SyntheticDistillationDataset(Dataset):
     """
-    Synthetic dataset for local prototyping without real data.
-
-    Generates random images and dummy text tokens to verify that:
-        1. The full pipeline (teacher + student) fits in VRAM.
-        2. Gradients flow correctly through the student.
-        3. The loss decreases over training steps.
+    Random tokens laid out like real samples. Checks shapes, VRAM and gradient
+    flow only: a falling loss here says nothing about learning.
 
     Args:
-        num_samples:     Number of synthetic samples.
-        teacher_seq_len: Sequence length for teacher input_ids.
-        student_seq_len: Sequence length for student input_ids.
-        teacher_vocab_size: Vocab size of the teacher tokenizer.
-        student_vocab_size: Vocab size of the student tokenizer.
+        num_samples:    Number of synthetic samples.
+        teacher_length: Teacher sequence length after padding.
+        text_len:       Text tokens after the image block.
+        response_len:   How many of those are response (target) tokens.
+        vocab_size:     Range to draw ordinary token IDs from.
     """
+
+    IMAGE_TOKEN_ID = 32000
+    PAD_TOKEN_ID = 32001
+    NUM_IMAGE_TOKENS = 576  # LLaVA-1.5 at 336x336
 
     def __init__(
         self,
         num_samples: int = 100,
-        teacher_seq_len: int = 1024,
-        student_seq_len: int = 1024,
-        teacher_vocab_size: int = 32000,
-        student_vocab_size: int = 50254,
+        teacher_length: int = 1024,
+        text_len: int = 128,
+        response_len: int = 64,
+        vocab_size: int = 32000,
     ):
         self.num_samples = num_samples
-        self.teacher_seq_len = teacher_seq_len
-        self.student_seq_len = student_seq_len
-        self.teacher_vocab_size = teacher_vocab_size
-        self.student_vocab_size = student_vocab_size
+        self.teacher_length = teacher_length
+        self.text_len = text_len
+        self.response_len = response_len
+        self.vocab_size = vocab_size
 
     def __len__(self) -> int:
         return self.num_samples
 
     def __getitem__(self, idx: int) -> dict:
-        # LLaVA requires exactly 576 <image> tokens (32000) when 336x336 pixel_values are provided
-        teacher_input_ids = torch.randint(0, self.teacher_vocab_size, (self.teacher_seq_len,))
-        teacher_input_ids[:576] = 32000
-        
+        text = torch.randint(3, self.vocab_size, (self.text_len,))
+        text_start = 1 + self.NUM_IMAGE_TOKENS  # BOS + image tokens
+        end = text_start + self.text_len
+
+        input_ids = torch.full((self.teacher_length,), self.PAD_TOKEN_ID, dtype=torch.long)
+        input_ids[0] = 1
+        input_ids[1:text_start] = self.IMAGE_TOKEN_ID
+        input_ids[text_start:end] = text
+        attention_mask = torch.zeros(self.teacher_length, dtype=torch.long)
+        attention_mask[:end] = 1
+
+        labels = text.clone()
+        labels[: -self.response_len] = IGNORE_INDEX
+
         return {
-            # Teacher inputs
             "pixel_values": torch.randn(3, 336, 336),
-            "input_ids": teacher_input_ids,
-            "attention_mask": torch.ones(self.teacher_seq_len, dtype=torch.long),
-            # Student inputs
+            "input_ids": input_ids,
+            "attention_mask": attention_mask,
+            "teacher_text_start": torch.tensor(text_start),
             "student_pixel_values": torch.randn(3, 224, 224),
-            "student_input_ids": torch.randint(0, self.student_vocab_size, (self.student_seq_len,)),
-            # Labels
-            "labels": torch.randint(0, self.student_vocab_size, (self.student_seq_len,)),
+            "student_input_ids": text,
+            "labels": labels,
         }
 
 
 class DistillationCollator:
     """
-    Custom collator that stacks all tensor fields into batches.
-
-    This is needed because we have heterogeneous tensor shapes
-    (teacher images are 336x336, student images are 224x224).
+    Stacks tensors into batches. Student text has a different length per sample,
+    so it is right-padded to the longest in the batch.
     """
+
+    PAD_VALUES = {"student_input_ids": 0, "labels": IGNORE_INDEX}
 
     def __call__(self, batch: list[dict]) -> dict:
         collated = {}
-        keys = batch[0].keys()
-        for key in keys:
-            collated[key] = torch.stack([sample[key] for sample in batch])
+        for key in batch[0]:
+            values = [sample[key] for sample in batch]
+            if key in self.PAD_VALUES:
+                collated[key] = pad_right(values, self.PAD_VALUES[key])
+            else:
+                collated[key] = torch.stack(values)
         return collated

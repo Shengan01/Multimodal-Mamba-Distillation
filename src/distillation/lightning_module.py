@@ -18,18 +18,33 @@ References:
     Zhu et al., "Vision Mamba", arXiv:2401.09417.
 """
 
+import math
+
 import torch
 import pytorch_lightning as pl
 from torch.optim import AdamW
-from torch.optim.lr_scheduler import CosineAnnealingLR
+from torch.optim.lr_scheduler import LambdaLR
 
 from src.models.student import StudentMultimodalMamba
 from src.distillation.losses import (
-    SoftDistillationLoss,
     CombinedDistillationLoss,
-    SparseSoftDistillationLoss,
-    SparseCombinedDistillationLoss,
+    gather_teacher_rows,
+    select_target_positions,
 )
+
+
+def warmup_cosine(step: int, warmup_steps: int, max_steps: int, min_ratio: float = 0.01) -> float:
+    """
+    LR multiplier: linear warm-up to 1, then cosine decay to min_ratio.
+
+    Warm-up is capped at half the run so that short runs still reach the peak.
+    After max_steps the multiplier stays at min_ratio.
+    """
+    warmup_steps = min(warmup_steps, max_steps // 2)
+    if step < warmup_steps:
+        return (step + 1) / warmup_steps
+    progress = min(1.0, (step - warmup_steps) / max(1, max_steps - warmup_steps))
+    return min_ratio + (1 - min_ratio) * 0.5 * (1 + math.cos(math.pi * progress))
 
 
 class MambaDistillationModule(pl.LightningModule):
@@ -48,7 +63,7 @@ class MambaDistillationModule(pl.LightningModule):
         alpha:             Weight for soft loss vs hard loss (1.0 = pure soft).
         lr:                Learning rate for AdamW.
         weight_decay:      Weight decay for AdamW.
-        warmup_steps:      Linear warmup steps before cosine decay.
+        warmup_steps:      Linear warmup steps before cosine decay (at most max_steps // 2).
         max_steps:         Total training steps (for cosine schedule).
         cached_mode:       If True, skip loading teacher; expect cached logits in batch.
         compile_student:   If True, apply torch.compile() to the student for speedup.
@@ -87,6 +102,7 @@ class MambaDistillationModule(pl.LightningModule):
         self.student = StudentMultimodalMamba(
             vim_config=vim_config,
             mamba_model_id=mamba_model_id,
+            tokenizer_id=teacher_model_id,
         )
 
         # Optional: torch.compile for ~20-30% speedup
@@ -94,27 +110,8 @@ class MambaDistillationModule(pl.LightningModule):
             print("Compiling student model with torch.compile()...")
             self.student = torch.compile(self.student)
 
-        # Loss function — choose sparse variant for cached mode
-        if cached_mode:
-            if alpha < 1.0:
-                self.criterion = SparseCombinedDistillationLoss(
-                    temperature=temperature,
-                    alpha=alpha,
-                )
-                self._use_combined_loss = True
-            else:
-                self.criterion = SparseSoftDistillationLoss(temperature=temperature)
-                self._use_combined_loss = False
-        else:
-            if alpha < 1.0:
-                self.criterion = CombinedDistillationLoss(
-                    temperature=temperature,
-                    alpha=alpha,
-                )
-                self._use_combined_loss = True
-            else:
-                self.criterion = SoftDistillationLoss(temperature=temperature)
-                self._use_combined_loss = False
+        # One loss for both modes; it takes dense or top-K teacher logits
+        self.criterion = CombinedDistillationLoss(temperature=temperature, alpha=alpha)
 
     def forward(
         self,
@@ -124,13 +121,21 @@ class MambaDistillationModule(pl.LightningModule):
         """Forward pass through the student only (for inference)."""
         return self.student(pixel_values, input_ids)
 
+    def _student_targets(self, batch: dict):
+        """Run the student and keep the rows that predict a response token."""
+        student_logits = self.student(
+            pixel_values=batch["student_pixel_values"],
+            input_ids=batch["student_input_ids"],
+        )
+        return select_target_positions(student_logits, batch["labels"])
+
     def _compute_loss_online(self, batch: dict) -> tuple[torch.Tensor, dict]:
         """
         Online distillation: run teacher + student on each step.
 
         Args:
             batch: dict with keys: pixel_values, input_ids, attention_mask,
-                   student_pixel_values, student_input_ids, labels.
+                   teacher_text_start, student_pixel_values, student_input_ids, labels.
         """
         # Teacher forward (frozen, no grad)
         with torch.no_grad():
@@ -140,44 +145,10 @@ class MambaDistillationModule(pl.LightningModule):
                 pixel_values=batch["pixel_values"],
             )
 
-        # Student forward
-        student_logits = self.student(
-            pixel_values=batch["student_pixel_values"],
-            input_ids=batch["student_input_ids"],
-        )
+        logits, targets, mask = self._student_targets(batch)
+        teacher_rows = gather_teacher_rows(teacher_logits, batch["teacher_text_start"], mask)
 
-        # Align sequence lengths
-        min_seq = min(student_logits.size(1), teacher_logits.size(1))
-        student_logits_full = student_logits[:, -min_seq:, :]
-        teacher_logits_aligned = teacher_logits[:, -min_seq:, :]
-
-        # Align vocabulary sizes
-        min_vocab = min(student_logits_full.size(-1), teacher_logits_aligned.size(-1))
-        student_logits_aligned = student_logits_full[:, :, :min_vocab]
-        teacher_logits_aligned = teacher_logits_aligned[:, :, :min_vocab]
-
-        # Compute loss
-        if self._use_combined_loss:
-            labels = batch.get("labels", None)
-            if labels is not None:
-                labels_aligned = labels[:, -min_seq:]
-            else:
-                labels_aligned = torch.full(
-                    (student_logits_full.size(0), min_seq),
-                    fill_value=-100,
-                    device=student_logits_full.device,
-                    dtype=torch.long,
-                )
-            loss, loss_dict = self.criterion(
-                student_logits_full=student_logits_full,
-                student_logits_aligned=student_logits_aligned,
-                teacher_logits_aligned=teacher_logits_aligned,
-                labels=labels_aligned,
-            )
-        else:
-            loss = self.criterion(student_logits_aligned, teacher_logits_aligned)
-            loss_dict = {"loss_soft": loss.detach()}
-
+        loss, loss_dict = self.criterion(logits, targets, teacher_logits=teacher_rows)
         loss_dict["loss"] = loss.detach()
         return loss, loss_dict
 
@@ -189,55 +160,22 @@ class MambaDistillationModule(pl.LightningModule):
             batch: dict with keys: teacher_topk_values, teacher_topk_indices,
                    teacher_vocab_size, student_pixel_values, student_input_ids, labels.
         """
-        # Student forward
-        student_logits = self.student(
-            pixel_values=batch["student_pixel_values"],
-            input_ids=batch["student_input_ids"],
+        logits, targets, mask = self._student_targets(batch)
+
+        if logits.size(-1) != batch["teacher_vocab_size"]:
+            raise ValueError(
+                f"Vocabulary mismatch: student {logits.size(-1)} vs cached teacher "
+                f"{batch['teacher_vocab_size']}"
+            )
+
+        # Cached rows line up with student text positions; drop the last, as the
+        # next-token shift does
+        teacher_topk = (
+            batch["teacher_topk_values"][:, :-1][mask],
+            batch["teacher_topk_indices"][:, :-1][mask],
         )
 
-        # Get cached teacher data
-        teacher_topk_values = batch["teacher_topk_values"]   # (B, teacher_seq, top_k)
-        teacher_topk_indices = batch["teacher_topk_indices"]  # (B, teacher_seq, top_k)
-        teacher_vocab_size = batch["teacher_vocab_size"]      # int
-
-        # Align sequence lengths (student may have vision tokens prepended)
-        teacher_seq = teacher_topk_values.size(1)
-        student_seq = student_logits.size(1)
-        min_seq = min(teacher_seq, student_seq)
-
-        student_logits_aligned = student_logits[:, -min_seq:, :]
-        teacher_topk_values = teacher_topk_values[:, -min_seq:, :]
-        teacher_topk_indices = teacher_topk_indices[:, -min_seq:, :]
-
-        labels = batch.get("labels", None)
-        if labels is not None:
-            labels_aligned = labels[:, -min_seq:]
-        else:
-            labels_aligned = torch.full(
-                (student_logits_aligned.size(0), min_seq),
-                fill_value=-100,
-                device=student_logits_aligned.device,
-                dtype=torch.long,
-            )
-
-        # Compute loss
-        if self._use_combined_loss:
-            loss, loss_dict = self.criterion(
-                student_logits=student_logits_aligned,
-                teacher_topk_values=teacher_topk_values,
-                teacher_topk_indices=teacher_topk_indices,
-                teacher_vocab_size=teacher_vocab_size,
-                labels=labels_aligned,
-            )
-        else:
-            loss = self.criterion(
-                student_logits_aligned,
-                teacher_topk_values,
-                teacher_topk_indices,
-                teacher_vocab_size,
-            )
-            loss_dict = {"loss_soft": loss.detach()}
-
+        loss, loss_dict = self.criterion(logits, targets, teacher_topk=teacher_topk)
         loss_dict["loss"] = loss.detach()
         return loss, loss_dict
 
@@ -272,10 +210,9 @@ class MambaDistillationModule(pl.LightningModule):
             betas=(0.9, 0.95),
         )
 
-        scheduler = CosineAnnealingLR(
+        scheduler = LambdaLR(
             optimizer,
-            T_max=self.hparams.max_steps - self.hparams.warmup_steps,
-            eta_min=self.hparams.lr * 0.01,
+            lambda step: warmup_cosine(step, self.hparams.warmup_steps, self.hparams.max_steps),
         )
 
         return {

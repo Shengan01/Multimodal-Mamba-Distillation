@@ -108,12 +108,12 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--lr", type=float, default=1e-4, help="Learning rate.")
     parser.add_argument("--weight_decay", type=float, default=0.01, help="AdamW weight decay.")
     parser.add_argument("--max_steps", type=int, default=10000, help="Total training steps.")
-    parser.add_argument("--warmup_steps", type=int, default=100, help="LR warmup steps.")
+    parser.add_argument("--warmup_steps", type=int, default=100, help="LR warmup steps (at most max_steps // 2).")
     parser.add_argument("--val_check_interval", type=float, default=0.25, help="Validation frequency.")
     parser.add_argument(
         "--precision",
         type=str,
-        default="16-mixed",
+        default="bf16-mixed",  # 16-mixed overflows fp16 in the student's first Mamba layer and gives NaNs
         choices=["32", "16-mixed", "bf16-mixed"],
         help="Training precision.",
     )
@@ -277,7 +277,7 @@ def main():
     print(f"   Batch:       {args.batch_size} × {args.accumulate_grad_batches} accum")
     print(f"   Max Steps:   {args.max_steps}")
     if args.compile:
-        print(f"   Compiled:    ✅ torch.compile()")
+        print("   Compiled:    ✅ torch.compile()")
     print("=" * 60)
 
     trainer.fit(model, train_loader, val_loader)

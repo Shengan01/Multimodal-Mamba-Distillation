@@ -22,6 +22,10 @@ from mamba_ssm.models.mixer_seq_simple import MambaLMHeadModel
 
 from src.models.vision_mamba import VisionMambaEncoder
 from src.models.multimodal_connector import MultimodalProjector
+from src.models.vocab_transplant import transplant_embeddings
+
+# Tokenizer the pretrained state-spaces Mamba checkpoints were trained with
+PRETRAINED_TOKENIZER_ID = "EleutherAI/gpt-neox-20b"
 
 
 class StudentMultimodalMamba(nn.Module):
@@ -37,6 +41,9 @@ class StudentMultimodalMamba(nn.Module):
                                  "state-spaces/mamba-1.4b",
                                  "state-spaces/mamba2-130m", etc.
         img_size:       Input image resolution for the vision encoder.
+        tokenizer_id:   Tokenizer shared with the teacher. The pretrained
+                        embeddings are moved onto its vocabulary.
+        vocab_size:     Size of the teacher's logits.
     """
 
     def __init__(
@@ -44,6 +51,8 @@ class StudentMultimodalMamba(nn.Module):
         vim_config: str = "vim-tiny",
         mamba_model_id: str = "state-spaces/mamba-130m",
         img_size: int = 224,
+        tokenizer_id: str = "llava-hf/llava-1.5-7b-hf",
+        vocab_size: int = 32064,
     ):
         super().__init__()
 
@@ -71,14 +80,28 @@ class StudentMultimodalMamba(nn.Module):
             lm_dim=lm_dim,
         )
 
-        # 4. Tokenizer (Mamba models trained on Pile use the GPT-NeoX tokenizer)
-        self.tokenizer = AutoTokenizer.from_pretrained("EleutherAI/gpt-neox-20b")
-        if self.tokenizer.pad_token is None:
-            self.tokenizer.pad_token = self.tokenizer.eos_token
+        # 4. Switch to the teacher's vocabulary so token IDs mean the same thing
+        self.tokenizer = AutoTokenizer.from_pretrained(tokenizer_id)
+        self._use_vocabulary(vocab_size, lm_dim)
 
         # Store dimensions for external access
         self._lm_dim = lm_dim
-        self._vision_dim = vision_dim
+
+    def _use_vocabulary(self, vocab_size: int, lm_dim: int) -> None:
+        """Replace the embedding table and LM head (kept tied, as pretrained)."""
+        weight = transplant_embeddings(
+            source_weight=self.language_model.backbone.embedding.weight.detach(),
+            source_tokenizer=AutoTokenizer.from_pretrained(PRETRAINED_TOKENIZER_ID),
+            target_tokenizer=self.tokenizer,
+            target_vocab_size=vocab_size,
+        )
+        embedding = nn.Embedding(vocab_size, lm_dim)
+        lm_head = nn.Linear(lm_dim, vocab_size, bias=False)
+        embedding.weight = nn.Parameter(weight)
+        lm_head.weight = embedding.weight
+        self.language_model.backbone.embedding = embedding
+        self.language_model.lm_head = lm_head
+        self.language_model.config.vocab_size = vocab_size
 
     @property
     def hidden_size(self) -> int:

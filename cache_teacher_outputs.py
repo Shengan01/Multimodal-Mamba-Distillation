@@ -23,10 +23,14 @@ Usage:
         --top_k 64 \
         --limit 100
 
-Disk usage estimate (150K samples, seq_len=1024):
-    top_k=32:  ~20 GB
-    top_k=64:  ~40 GB
-    top_k=128: ~78 GB
+Disk usage: each sample is ~0.6 MB of student image plus 6 bytes x top_k per
+text token. At ~150 text tokens and top_k=64 that is ~0.66 MB per sample,
+about 105 GB for the full 157,712 samples.
+
+Only positions after the image block are cached (that is where the student has
+matching tokens). Top-K is an approximation of the full teacher distribution,
+and a poor one at the default training temperature of 4 (see
+SparseSoftDistillationLoss). Prefer online mode for results you will report.
 
 Reference:
     Hinton et al., "Distilling the Knowledge in a Neural Network", 2015.
@@ -36,7 +40,6 @@ Reference:
 
 import argparse
 import json
-import os
 import time
 from pathlib import Path
 
@@ -44,8 +47,10 @@ import torch
 from PIL import Image
 from tqdm import tqdm
 from torchvision import transforms
-from transformers import AutoProcessor, AutoTokenizer
+from transformers import AutoProcessor
 
+from src.data.cached_dataset import CACHE_FORMAT_VERSION
+from src.data.encoding import encode_conversation
 from src.models.teacher import TeacherLLaVA
 
 
@@ -124,12 +129,6 @@ def main():
         load_in_4bit=True,
     )
     teacher_processor = AutoProcessor.from_pretrained(args.teacher_model_id)
-    teacher_processor.tokenizer.padding_side = "left"
-
-    # Load student tokenizer (we also cache student_input_ids + labels)
-    student_tokenizer = AutoTokenizer.from_pretrained("EleutherAI/gpt-neox-20b")
-    if student_tokenizer.pad_token is None:
-        student_tokenizer.pad_token = student_tokenizer.eos_token
 
     images_dir = Path(args.images_dir)
 
@@ -166,62 +165,32 @@ def main():
             # Extract text
             instruction, response = extract_conversation(item)
 
-            # --- Teacher preprocessing ---
-            teacher_prompt = f"USER: <image>\n{instruction}\nASSISTANT: {response}"
-            teacher_inputs = teacher_processor(
-                text=teacher_prompt,
-                images=image,
-                return_tensors="pt",
-                max_length=args.max_length,
-                truncation=True,
-                padding="max_length",
+            sample = encode_conversation(
+                teacher_processor, image, instruction, response, args.max_length
             )
-
-            # Move to GPU
-            teacher_inputs = {
-                k: v.cuda() if isinstance(v, torch.Tensor) else v
-                for k, v in teacher_inputs.items()
-            }
+            input_ids = sample["teacher_input_ids"].unsqueeze(0).cuda()
 
             # Teacher forward pass
             with torch.no_grad(), torch.autocast(device_type="cuda", dtype=torch.float16):
                 teacher_logits, _ = teacher(
-                    input_ids=teacher_inputs["input_ids"],
-                    attention_mask=teacher_inputs["attention_mask"],
-                    pixel_values=teacher_inputs["pixel_values"],
+                    input_ids=input_ids,
+                    attention_mask=torch.ones_like(input_ids),
+                    pixel_values=sample["teacher_pixel_values"].unsqueeze(0).cuda(),
                 )
 
-            # Extract top-K logits (sparse representation)
-            # teacher_logits shape: (1, seq_len, vocab_size)
-            logits = teacher_logits.squeeze(0).float()  # (seq_len, vocab_size)
+            # Keep the text positions only, as top-K logits
+            logits = teacher_logits[0, sample["text_start"]:].float()  # (text_len, vocab)
             topk_values, topk_indices = torch.topk(logits, k=args.top_k, dim=-1)
-            # topk_values:  (seq_len, top_k) — float16 to save space
-            # topk_indices: (seq_len, top_k) — int32
-
-            # --- Student preprocessing ---
-            student_pixel_values = STUDENT_IMAGE_TRANSFORM(image)
-            student_text = f"{instruction} {response}"
-            student_tokens = student_tokenizer(
-                student_text,
-                return_tensors="pt",
-                max_length=args.max_length,
-                truncation=True,
-                padding="max_length",
-            )
-            student_input_ids = student_tokens["input_ids"].squeeze(0)
-            labels = student_input_ids.clone()
-            labels[labels == student_tokenizer.pad_token_id] = -100
 
             # Save everything to disk
             cache_data = {
-                # Teacher outputs (sparse top-K)
-                "teacher_topk_values": topk_values.half().cpu(),     # (seq_len, top_k)
-                "teacher_topk_indices": topk_indices.int().cpu(),    # (seq_len, top_k)
-                "teacher_vocab_size": logits.size(-1),               # scalar
-                # Student inputs
-                "student_pixel_values": student_pixel_values.cpu(),  # (3, 224, 224)
-                "student_input_ids": student_input_ids.cpu(),        # (seq_len,)
-                "labels": labels.cpu(),                              # (seq_len,)
+                "format_version": CACHE_FORMAT_VERSION,
+                "teacher_topk_values": topk_values.half().cpu(),     # (text_len, top_k)
+                "teacher_topk_indices": topk_indices.int().cpu(),    # (text_len, top_k)
+                "teacher_vocab_size": logits.size(-1),
+                "student_pixel_values": STUDENT_IMAGE_TRANSFORM(image),  # (3, 224, 224)
+                "student_input_ids": sample["student_input_ids"],     # (text_len,)
+                "labels": sample["labels"],                           # (text_len,)
             }
             torch.save(cache_data, cache_path)
             cached_count += 1

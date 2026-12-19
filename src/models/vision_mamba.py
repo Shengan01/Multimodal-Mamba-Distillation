@@ -5,9 +5,8 @@ Uses the standard `mamba_ssm.Mamba` block from PyPI and implements
 bidirectional scanning at the model level by running pairs of layers
 in forward and backward directions and summing the results.
 
-This is exactly how the official Vim paper implements it — the Mamba
-block itself is standard; the bidirectionality comes from processing
-the token sequence in both directions across alternating layers.
+This is a simplification of the Vim paper, which scans in both directions
+inside each block and gates the two results.
 
 Reference:
     Zhu et al., "Vision Mamba: Efficient Visual Representation Learning
@@ -233,8 +232,8 @@ class VisionMambaEncoder(nn.Module):
 
     Bidirectional scanning is implemented at the model level:
     layers are processed in pairs — one forward, one on the flipped
-    sequence — and the results are summed. This is exactly how the
-    official Vim paper implements it (not via custom Mamba kwargs).
+    sequence — and their mixer outputs are summed onto one shared residual.
+    (The Vim paper instead does both directions inside each block.)
 
     Architecture:
         Image -> PatchEmbed -> [CLS] + pos_embed -> Bi-Mamba blocks -> Norm -> features
@@ -382,8 +381,8 @@ class VisionMambaEncoder(nn.Module):
         # ── Bidirectional Mamba scanning ──────────────────────────
         # Process layers in pairs: one sees the forward sequence,
         # the other sees the flipped (backward) sequence.
-        # Their outputs are summed — this is how Vim achieves
-        # bidirectional context without modifying the Mamba block.
+        # Their mixer outputs are summed, which gives bidirectional
+        # context without modifying the Mamba block.
         residual = None
         hidden_states = x
         for i in range(len(self.layers) // 2):
@@ -395,7 +394,10 @@ class VisionMambaEncoder(nn.Module):
                 None if residual is None else residual.flip([1]),
             )
             hidden_states = hidden_states_f + hidden_states_b.flip([1])
-            residual = residual_f + residual_b.flip([1])
+            # Both branches carry the same incoming residual, so average
+            # them (they differ only by drop path). Adding would double the
+            # residual at every pair.
+            residual = (residual_f + residual_b.flip([1])) / 2
 
         # Handle odd number of layers
         if len(self.layers) % 2 == 1:

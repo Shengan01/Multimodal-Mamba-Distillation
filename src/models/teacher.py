@@ -14,7 +14,6 @@ import torch
 import torch.nn as nn
 from transformers import (
     LlavaForConditionalGeneration,
-    AutoProcessor,
     BitsAndBytesConfig,
 )
 
@@ -57,7 +56,6 @@ class TeacherLLaVA(nn.Module):
             torch_dtype=torch.float16,
             low_cpu_mem_usage=True,
         )
-        self.processor = AutoProcessor.from_pretrained(model_id)
 
         # Freeze all teacher parameters — no gradients ever flow through here
         self.model.eval()
@@ -100,22 +98,3 @@ class TeacherLLaVA(nn.Module):
             output_hidden_states=True,
         )
         return outputs.logits, outputs.hidden_states
-
-    def preprocess(self, images, text_prompts: list[str]) -> dict:
-        """
-        Use the LLaVA processor to prepare inputs for forward().
-
-        Args:
-            images:       list of PIL.Image or a single image.
-            text_prompts: list of text strings (one per image).
-
-        Returns:
-            dict with keys: input_ids, attention_mask, pixel_values.
-        """
-        inputs = self.processor(
-            text=text_prompts,
-            images=images,
-            return_tensors="pt",
-            padding=True,
-        )
-        return inputs
