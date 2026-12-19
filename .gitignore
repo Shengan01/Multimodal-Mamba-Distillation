@@ -1,0 +1,20 @@
+# data, weights and runs
+.venv/
+checkpoints/
+lightning_logs/
+wandb/
+teacher_cache/
+src/data/*.json
+src/data/coco2017/
+*.ckpt
+*.pt
+*.log
+__pycache__/
+# local only
+api.txt
+.env
+scratch.py
+task.md
+implementation_plan.md
+PhD_Assessment.md
+distillation_concept.png
